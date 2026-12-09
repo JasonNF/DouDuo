@@ -47,6 +47,17 @@ check(P.horizon(shape: tiny, playhead: nil, current: false, cellular: true) == 1
 // 不超文件尾
 check(P.horizon(shape: shape, playhead: 99, current: true, cellular: false) == shape.total, "clamp total")
 
+let longShape = P.Shape(total: 22_000_000, mediaStart: 700_000, duration: 587)
+let baseLong = P.horizon(shape: longShape, playhead: 67, current: true, cellular: false)
+let fedAt: Int64 = 15_853_000
+check(P.topUp(base: baseLong, fedEnd: fedAt, buffered: 2.2, shape: longShape, cellular: false) > fedAt + Int64(longShape.bytesPerSecond * 27), "topup when buffer short")
+check(P.topUp(base: baseLong, fedEnd: fedAt, buffered: 31, shape: longShape, cellular: false) == baseLong, "no topup when buffer full")
+check(P.topUp(base: baseLong, fedEnd: nil, buffered: 2, shape: longShape, cellular: false) == baseLong, "no topup without fed")
+check(P.topUp(base: baseLong, fedEnd: longShape.total - 10, buffered: 0, shape: longShape, cellular: false) == longShape.total, "topup clamp total")
+check(P.topUp(base: baseLong, fedEnd: 1_000_000, buffered: 2, shape: longShape, cellular: false) == baseLong, "topup never lowers base")
+check(P.topUp(base: baseLong, fedEnd: fedAt, buffered: 20, shape: longShape, cellular: true) == baseLong, "cellular target is 18 seconds")
+check(P.topUp(base: baseLong, fedEnd: fedAt, buffered: nil, shape: longShape, cellular: false) == baseLong, "no sample yet")
+
 // 下一段请求：跳过本地已有、停在下一个已缓存区间前、不超过允许范围、单次 ≤ chunk
 let have: [Range<Int64>] = [0..<1_000_000, 1_500_000..<2_000_000]
 check(P.nextFetch(need: 0, ranges: have, total: 10_000_000, allowed: 5_000_000) == 1_000_000..<1_500_000, "fill gap")
@@ -100,7 +111,9 @@ class StreamPlan(unittest.TestCase):
         self.assertIn("DYStream.asset(id: id, remote: url)", PLAYER)
         self.assertIn("DYStream.asset(for: a, remote: url)", FEED)
         # 播放位置驱动下载上限
-        self.assertIn("DYStreamStore.shared.setPlayhead(id, t.seconds)", PLAYER)
+        self.assertIn("DYStreamStore.shared.setPlayhead(id, now, buffer: buffer)", PLAYER)
+        self.assertIn("DYStreamStore.shared.noteSeek(id)", PLAYER)
+        self.assertEqual(STREAM.count("DYStreamStore.shared.noteFed(e, upTo:"), 2)
         # 划到就算当前条（不等起播），否则长视频互相等永远起不来
         self.assertIn("DYStreamStore.shared.activate(id", PLAYER)
         # 用流量时不再整条预下载

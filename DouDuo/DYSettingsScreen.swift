@@ -209,6 +209,7 @@ struct DYSettingsScreen: View {
                 Section {
                     LabeledContent("当前版本", value: DDAppVersion.display)
                         .accessibilityIdentifier("douyin.about.version")
+                    DDCheckUpdateButton()
                     Button {
                         showNotes = true
                     } label: {

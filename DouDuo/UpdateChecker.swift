@@ -1,118 +1,91 @@
-// 启动时检查有没有新版本。
-// 读发行版页 releases/latest 的跳转，最终 URL 就是 .../releases/tag/vX.Y.Z，从中取版本号（不走 API，免限流）。
-// GitHub 仓库 81199000/DouDuo（公开）。更新统一指向自家 oneduo.app：
-// 版本号先读 dl.oneduo.app 上的软件源（Cloudflare R2，发版时同步，不限流），读不到再看 Gitee 的 releases/latest 跳转；
-// 更新方式：打开电脑上的一键签自动装新版（登录态保留）；「去一键签更新」打开 oneduo.app（没装一键签的从这里下载）。
 import Foundation
-import UIKit
 
-struct DDUpdate: Equatable {
-    let version: String        // 例如 1.3.1（不带 v）
-    let tag: String            // v1.3.1
-    var pageURL: URL { DDUpdateChecker.updatePage }
+struct DDUpdate: Equatable, Identifiable {
+    let version: String
+    let build: Int?
+    let tag: String
+    let notes: String
+
+    var id: String { tag }
+    var display: String { build.map { "\(version)（\($0)）" } ?? version }
+    var pageURL: URL { DDUpdateChecker.releasesURL.appendingPathComponent("tag").appendingPathComponent(tag) }
 }
 
 enum DDUpdateChecker {
-    static let repo = "81199000/DouDuo"
-    /// 国内镜像（公开），更新检查和下载页以它为准
-    static let giteeRepo = "remon8/douduo"
-    /// 用户点过「关闭 / 去更新」的版本，记下来就不再提示这个版本
-    static let dismissedKey = "douduo_dismissed_update_v1"
-    /// 自家分发：软件源（R2）与更新页
-    static let sourceURL = URL(string: "https://dl.oneduo.app/douduo/douduo.json")!
-    static let updatePage = URL(string: "https://oneduo.app/")!
-    /// 「关于」跳转的开源仓库（GitHub，公开）
-    static var repoURL: URL { URL(string: "https://github.com/\(repo)")! }
+    static let repo = "JasonNF/DouDuo"
+    static let repoURL = URL(string: "https://github.com/\(repo)")!
+    static let releasesURL = repoURL.appendingPathComponent("releases")
+    static let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    static let currentBuild = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
 
-    static var currentVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0"
+    enum Failure: LocalizedError {
+        case network, noRelease, invalidRelease
+
+        var errorDescription: String? {
+            switch self {
+            case .network: "无法连接 GitHub，请稍后重试"
+            case .noRelease: "仓库暂无正式版"
+            case .invalidRelease: "无法识别发布版本"
+            }
+        }
     }
 
-    static var dismissedVersion: String {
-        get { UserDefaults.standard.string(forKey: dismissedKey) ?? "" }
-        set { UserDefaults.standard.set(newValue, forKey: dismissedKey) }
+    private struct Release: Decodable {
+        let tag_name: String
+        let body: String?
+        let draft: Bool
+        let prerelease: Bool
     }
 
-    /// 有更新返回新版信息，没有/查不到返回 nil
-    static func latest() async -> DDUpdate? {
+    // 同一版本可用 v1.2.3-build54 区分不同 IPA 构建。
+    static func parseRelease(_ data: Data) throws -> DDUpdate {
+        guard let release = try? JSONDecoder().decode(Release.self, from: data) else { throw Failure.invalidRelease }
+        guard !release.draft, !release.prerelease else { throw Failure.noRelease }
+        let tag = release.tag_name
+        let raw = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        let parts = raw.components(separatedBy: "-build")
+        let version = parts[0]
+        let digits = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard (2...3).contains(digits.count), digits.allSatisfy({ UInt($0) != nil && $0.allSatisfy(\.isNumber) }),
+              parts.count <= 2 else { throw Failure.invalidRelease }
+        var build: Int?
+        if parts.count == 2 {
+            guard let number = Int(parts[1]), number > 0, parts[1].allSatisfy(\.isNumber) else { throw Failure.invalidRelease }
+            build = number
+        }
+        return DDUpdate(version: version, build: build, tag: tag, notes: release.body ?? "")
+    }
+
+    static func isNewer(_ remote: DDUpdate, than version: String = currentVersion, build: String = currentBuild) -> Bool {
+        let lhs = remote.version.split(separator: ".").compactMap { UInt($0) }
+        let rhs = version.split(separator: ".").compactMap { UInt($0) }
+        for i in 0..<max(lhs.count, rhs.count) {
+            let a = i < lhs.count ? lhs[i] : 0
+            let b = i < rhs.count ? rhs[i] : 0
+            if a != b { return a > b }
+        }
+        guard let number = remote.build, let local = Int(build) else { return false }
+        return number > local
+    }
+
+    static func latest() async throws -> DDUpdate {
         #if DEBUG
-        // 调试：DOUDUO_FAKEUPDATE=1 假装远端有 9.9.9，用来看弹窗长什么样
         if ProcessInfo.processInfo.environment["DOUDUO_FAKEUPDATE"] == "1" {
-            return DDUpdate(version: "9.9.9", tag: "v9.9.9")
+            return DDUpdate(version: "9.9.9", build: nil, tag: "v9.9.9", notes: "## 新功能\n- 测试版更新说明")
         }
         #endif
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 12
-        cfg.httpShouldSetCookies = false
-        let session = URLSession(configuration: cfg)
-        // 1. 自家软件源：apps[0].version 就是最新版
-        var src = URLRequest(url: sourceURL, timeoutInterval: 12)
-        src.setValue("DouDuo-iOS", forHTTPHeaderField: "User-Agent")
-        src.cachePolicy = .reloadIgnoringLocalCacheData
-        if let (data, resp) = try? await session.data(for: src),
-           (resp as? HTTPURLResponse)?.statusCode == 200,
-           let update = parseSource(data) {
-            return update
-        }
-        // 2. 兜底：Gitee 发行版 releases/latest 跳转
-        for page in ["https://gitee.com/\(giteeRepo)/releases/latest"] {
-            guard let url = URL(string: page) else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 12)
-            req.setValue("DouDuo-iOS", forHTTPHeaderField: "User-Agent")
-            guard let (_, resp) = try? await session.data(for: req),
-                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                  let final = http.url,
-                  let update = parse(final) else { continue }
-            return update
-        }
-        return nil
+        return try await release("latest")
     }
 
-    /// 软件源 JSON（全能签格式）→ 最新版本
-    static func parseSource(_ data: Data) -> DDUpdate? {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let apps = obj["apps"] as? [[String: Any]],
-              let ver = apps.first?["version"] as? String,
-              ver.first?.isNumber == true else { return nil }
-        return DDUpdate(version: ver, tag: "v" + ver)
-    }
-
-    /// 跟随跳转后的地址形如 /releases/tag/v1.3.1 → 版本信息；没发过 release 会停在 /releases，返回 nil
-    static func parse(_ final: URL) -> DDUpdate? {
-        let comps = final.pathComponents
-        guard let idx = comps.firstIndex(of: "tag"), idx + 1 < comps.count else { return nil }
-        let tag = comps[idx + 1]
-        let ver = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-        guard !ver.isEmpty, ver.first?.isNumber == true else { return nil }
-        return DDUpdate(version: ver, tag: tag)
-    }
-
-    /// 远端版本比本机新？
-    static func isNewer(_ remote: String, than local: String) -> Bool {
-        func parts(_ s: String) -> [Int] {
-            s.split(separator: ".").map { Int($0.prefix(while: \.isNumber)) ?? 0 }
-        }
-        let a = parts(remote), b = parts(local)
-        for i in 0..<max(a.count, b.count) {
-            let x = i < a.count ? a[i] : 0
-            let y = i < b.count ? b[i] : 0
-            if x != y { return x > y }
-        }
-        return false
-    }
-
-    /// 启动时调用：有新版本且这个版本没被关掉过，就返回它
-    static func check() async -> DDUpdate? {
-        guard let remote = await latest() else { return nil }
-        guard isNewer(remote.version, than: currentVersion) else { return nil }
-        guard dismissedVersion != remote.version else { return nil }
-        return remote
-    }
-
-    static func dismiss(_ update: DDUpdate) { dismissedVersion = update.version }
-
-    @MainActor
-    static func open(_ update: DDUpdate) {
-        UIApplication.shared.open(update.pageURL)
+    static func release(_ path: String) async throws -> DDUpdate {
+        let url = URL(string: "https://api.github.com/repos/\(repo)/releases/\(path)")!
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.setValue("DouDuo-iOS", forHTTPHeaderField: "User-Agent")
+        request.httpShouldHandleCookies = false
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.url == url else { throw Failure.network }
+        if http.statusCode == 404 { throw Failure.noRelease }
+        guard http.statusCode == 200 else { throw Failure.network }
+        return try parseRelease(data)
     }
 }

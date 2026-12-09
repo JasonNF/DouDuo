@@ -464,6 +464,9 @@ struct PlayerPage: View {
     @State private var seekPreview: Double = 0
     @State private var seekDelta: Double = 0
     @State private var previewImage: UIImage?
+    /// A pending seek owns the download playhead until AVPlayer acknowledges the new position.
+    @State private var seekTarget: Double?
+    @State private var seekGeneration = 0
     @State private var lastPreviewAt: Double = 0
     @State private var holdAnchor: Double = 0
     @State private var rateBoost = false
@@ -552,6 +555,7 @@ struct PlayerPage: View {
     }
 
     private func restorePosition(_ seconds: Double, using player: AVPlayer) {
+        if playbackIsActive { DYStreamStore.shared.noteSeek(id) }
         let time = CMTime(seconds: seconds, preferredTimescale: 600)
         guard offlineContext?.inLibrary == true else { player.seek(to: time); return }
         pendingOfflineSeek = seconds
@@ -1281,6 +1285,7 @@ struct PlayerPage: View {
             if completeOfflinePlayback() { return }
             if let onEnded { onEnded() }
             else {
+                DYStreamStore.shared.noteSeek(id)
                 p.seek(to: .zero)
                 seamAudio.loopToZero(rate: playRate, muted: muted)
             }
@@ -1607,6 +1612,7 @@ struct PlayerPage: View {
     /// 播放器拆了重建（卡死 / 出错 / 换 VLC）时从哪接着播：离线库按记下的进度；在线视频按刚才播到的位置
     /// （11-24 老板：长视频退出 App 回来播不了，等一会儿又从头播——以前在线视频重建一律从 0 开始）
     private var rebuildResumePosition: Double? {
+        if let seekTarget { return seekTarget }
         if offlineContext?.inLibrary == true { return pendingOfflineSeek ?? (firstFrame ? current : initialResumePosition) }
         let here = firstFrame ? current : (initialResumePosition ?? 0)
         guard here.isFinite, here > 1 else { return nil }
@@ -1615,6 +1621,7 @@ struct PlayerPage: View {
     }
 
     private func rebuild() {
+        let localResume = rebuildResumePosition
         cancelUpgrade()
         teardownPlayerOnly()
         #if DEBUG
@@ -1634,7 +1641,6 @@ struct PlayerPage: View {
         p.automaticallyWaitsToMinimizeStalling = true
         player = p
         attachObservers(p)
-        let localResume = rebuildResumePosition
         if let localResume {
             restorePosition(localResume, using: p)
             DYStreamStore.shared.setPlayhead(id, localResume)
@@ -1781,6 +1787,7 @@ struct PlayerPage: View {
 
     /// VLC 软解接管（AVPlayer 两次起不来 / 状态 failed）
     private func startVLC() {
+        var restoreWithVLC = rebuildResumePosition
         cancelUpgrade()
         teardownPlayerOnly()
         let source = offlineContext?.localOnly == true ? offlineContext?.localURL() : url
@@ -1789,7 +1796,6 @@ struct PlayerPage: View {
             return
         }
         let v = VLCPlayerController()
-        var restoreWithVLC = rebuildResumePosition
         if let restoreWithVLC { pendingOfflineSeek = restoreWithVLC; current = restoreWithVLC }
         v.onProgress = { [weak v] pos in
             guard let v else { return }
@@ -1871,6 +1877,7 @@ struct PlayerPage: View {
     }
 
     private func attachObservers(_ p: AVPlayer) {
+        seekTarget = nil
         waitObs?.invalidate()
         waitObs = p.observe(\.timeControlStatus, options: [.new]) { pl, _ in
             guard pl.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
@@ -1878,6 +1885,7 @@ struct PlayerPage: View {
         }
         timeToken = p.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { t in
             MainActor.assumeIsolated {
+                guard player === p, seekTarget == nil else { return }
                 let pos = seamAudio.currentMediaTime ?? t.seconds
                 if !seeking && pendingOfflineSeek == nil { current = pos }
                 if !firstFrame, t.seconds > 0.02 { firstFrame = true }
@@ -1896,7 +1904,18 @@ struct PlayerPage: View {
                     headCompleted = true
                     Task { await DYVideoCache.shared.completeLong(id: id) }
                 }
-                if playbackIsActive { DDNowPlaying.note(id, pos, owner: playbackID); DYStreamStore.shared.setPlayhead(id, t.seconds) }
+                if playbackIsActive, player === p {
+                    DDNowPlaying.note(id, pos, owner: playbackID)
+                    let now = p.currentTime().seconds
+                    if now.isFinite {
+                        let item = p.currentItem
+                        let buffer = item.flatMap { item -> (key: String, seconds: Double)? in
+                            guard let url = (item.asset as? AVURLAsset)?.url, let key = DYStream.id(of: url) else { return nil }
+                            return (key, bufferedAhead(item, from: now))
+                        }
+                        DYStreamStore.shared.setPlayhead(id, now, buffer: buffer)
+                    }
+                }
                 dmClock.sync(pos, playing: isPlaying && p.rate > 0 && !seeking, rate: Double(playRate))
                 refreshNowPlaying(pos)
                 // 原生声音模式下每 0.25s 拉回锁定倍速（交给 seamAudio：能交接给独立引擎就不走会卡一下的原生变速）；
@@ -1953,6 +1972,7 @@ struct PlayerPage: View {
     }
 
     private func teardownPlayerOnly() {
+        seekTarget = nil
         pictureInPicture.invalidate()
         seamAudio.reset()
         if let t = timeToken { player?.removeTimeObserver(t); timeToken = nil }
@@ -2046,6 +2066,7 @@ struct PlayerPage: View {
         } else {
             isPlaying = true
             seamAudio.play(rate: playRate, muted: muted)
+            if seekTarget != nil { watchPendingSeek(p, generation: seekGeneration) }
         }
         userPaused = !isPlaying
         let pos = seamAudio.currentMediaTime ?? p.currentTime().seconds
@@ -2066,13 +2087,23 @@ struct PlayerPage: View {
             pendingOfflineSeek = pos
             savePosition(pos)
         }
+        guard let p = player else { return }
+        seekGeneration &+= 1
+        let generation = seekGeneration
+        seekTarget = pos
         seamAudio.prepareForSeek()
+        if playbackIsActive {
+            DYStreamStore.shared.noteSeek(id)
+            DYStreamStore.shared.setPlayhead(id, pos)
+        }
         let tol = CMTime(seconds: 0.5, preferredTimescale: 600)
-        player?.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol) { [weak player] done in
-            guard done else { return }
+        watchPendingSeek(p, generation: generation)
+        p.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol) { [weak p] done in
             DispatchQueue.main.async {
-                guard let player, self.player === player else { return }
-                let landed = player.currentTime().seconds
+                guard let p, player === p, generation == seekGeneration else { return }
+                seekTarget = nil
+                guard done else { return }
+                let landed = p.currentTime().seconds
                 if pendingOfflineSeek == pos {
                     pendingOfflineSeek = nil
                     if canControlPlayback { savePosition(landed.isFinite ? landed : pos) }
@@ -2084,6 +2115,15 @@ struct PlayerPage: View {
         }
         hdPlayer?.seek(to: CMTime(seconds: pos, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol)
         current = pos
+    }
+
+    private func watchPendingSeek(_ p: AVPlayer, generation: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak p] in
+            guard let p, player === p, generation == seekGeneration, let target = seekTarget,
+                  canControlPlayback, isPlaying, !userPaused, !seeking, vlc == nil else { return }
+            DYLiveModel.log("DDSEEKSTUCK \(id.suffix(6)) target=\(target)")
+            rebuild()
+        }
     }
 
     private func requestPreview(_ time: Double) {
@@ -2100,6 +2140,7 @@ struct PlayerPage: View {
     }
 
     private func teardown() {
+        seekTarget = nil
         primeObs?.invalidate(); primeObs = nil
         pictureInPicture.invalidate()
         // 秒开陪跑中 / 走 VLC / 头部接续的不归还：手里的不是一份干净的原始播放器

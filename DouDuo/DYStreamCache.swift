@@ -154,6 +154,8 @@ final class DYStreamEntry: @unchecked Sendable {
     var fetched: Int64 = 0
     var lastUsed = Date()
     var adopted = false
+    /// 已按顺序交给播放器的末端，不计文件尾索引等跳读请求。
+    var fedEnd: Int64?
     /// 当前条的后台补货是否在跑
     var pumping = false
     /// 正在下载中的区间：别的请求要这段就等它写进来，不重复下
@@ -240,6 +242,7 @@ final class DYStreamStore: @unchecked Sendable {
     private var entries: [String: DYStreamEntry] = [:]
     private var items: [String: DYAweme] = [:]
     private var currentID: String?
+    private var bufferSample: (key: String, seconds: Double)?
     private var playhead: [String: Double] = [:]
     /// 当前条播放位置最后一次推进的时间：一直不动 = 还没起播 / 卡住等数据
     private var advancedAt = Date.distantPast
@@ -294,10 +297,11 @@ final class DYStreamStore: @unchecked Sendable {
     var currentVideoID: String? { lock.lock(); defer { lock.unlock() }; return currentID }
 
     /// 播放器每 0.25s 报一次（只报当前条）
-    func setPlayhead(_ id: String, _ seconds: Double) {
+    func setPlayhead(_ id: String, _ seconds: Double, buffer: (key: String, seconds: Double)? = nil) {
         lock.lock()
         let previous = currentID
         let moved = previous != id || abs((playhead[id] ?? -1) - seconds) > 0.05
+        bufferSample = buffer
         currentID = id; playhead[id] = seconds
         if moved { advancedAt = Date() }
         let leaving = previous != id ? entries.values.filter { $0.id == previous } : []
@@ -314,7 +318,12 @@ final class DYStreamStore: @unchecked Sendable {
         lock.lock()
         let previous = currentID
         let changed = previous != id
-        if changed { currentID = id; advancedAt = Date(); if playhead[id] == nil { playhead[id] = seconds } }
+        if changed {
+            bufferSample = nil
+            currentID = id
+            advancedAt = Date()
+            if playhead[id] == nil { playhead[id] = seconds }
+        }
         let leaving = changed ? entries.values.filter { $0.id == previous } : []
         lock.unlock()
         if changed { DYStreamLoader.shared.bump(); scheduleTrim() }
@@ -374,10 +383,32 @@ final class DYStreamStore: @unchecked Sendable {
 
     /// 这条现在最多允许下到哪个字节
     func horizon(_ e: DYStreamEntry) -> Int64? {
-        e.lock.lock(); let shape = e.shape; e.lock.unlock()
+        e.lock.lock(); let shape = e.shape, fed = e.fedEnd; e.lock.unlock()
         guard let shape else { return nil }
-        return DYStreamPlan.horizon(shape: shape, playhead: position(e.id), current: isCurrent(e.id),
-                                    cellular: DYNetPath.shared.cellular)
+        lock.lock()
+        let current = currentID == e.id
+        let position = playhead[e.id]
+        let ahead = bufferSample?.key == e.key ? bufferSample?.seconds : nil
+        lock.unlock()
+        let cellular = DYNetPath.shared.cellular
+        let base = DYStreamPlan.horizon(shape: shape, playhead: position, current: current, cellular: cellular)
+        guard current else { return base }
+        return DYStreamPlan.topUp(base: base, fedEnd: fed, buffered: ahead, shape: shape, cellular: cellular)
+    }
+
+    func noteSeek(_ id: String) {
+        lock.lock()
+        if currentID == id { bufferSample = nil }
+        let list = entries.values.filter { $0.id == id }
+        lock.unlock()
+        for e in list { e.lock.lock(); e.fedEnd = nil; e.lock.unlock() }
+    }
+
+    func noteFed(_ e: DYStreamEntry, upTo offset: Int64) {
+        e.lock.lock()
+        let inWindow = e.windows.contains { $0.contains(max(0, offset - 1)) }
+        if !inWindow { e.fedEnd = max(e.fedEnd ?? 0, offset) }
+        e.lock.unlock()
     }
 
     /// 下完整条：硬链接成正式缓存（DYVideoCache 的 <id>.mp4，不多占空间），之后直接本地播
@@ -697,6 +728,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                     guard let d, !d.isEmpty else { throw URLError(.cannotOpenFile) }
                     dr.respond(with: d)
                     cursor += Int64(d.count)
+                    DYStreamStore.shared.noteFed(e, upTo: cursor)
                     continue
                 }
                 // 2) 别的请求正在下这段：等它写进来（每 60ms 看一次），不重复下
@@ -737,6 +769,7 @@ final class DYStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
                     let piece = Int64(data.count) <= room ? data : data.prefix(Int(room))
                     dr.respond(with: piece)
                     fed += Int64(piece.count)
+                    DYStreamStore.shared.noteFed(e, upTo: fed)
                 }
                 // 200 整条回来时没直接喂（fed 没动），下一轮从本地读
                 cursor = fed

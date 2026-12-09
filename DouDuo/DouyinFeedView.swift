@@ -2199,8 +2199,6 @@ struct DYUpstreamFeedScreen: DYRecommendFeedHost {
             }
         }
         .modifier(DYDMBannerModifier(messagesVisible: showMessages, openMessages: { showMessages = true }))
-        // 启动查新版本 / 刚升级完显示一次本次更新内容
-        .modifier(DDReleaseNotesModifier())
     }
 
     @ViewBuilder
@@ -3506,8 +3504,6 @@ struct DYClassicFeedScreen: DYRecommendFeedHost {
             if !open { Task { await refreshNoticeUnread() } }
         }
         .modifier(DYDMBannerModifier(messagesVisible: showMessages, openMessages: { showMessages = true }))
-        // 启动查新版本 / 刚升级完显示一次本次更新内容
-        .modifier(DDReleaseNotesModifier())
     }
 
     private var systemTabs: some View {

@@ -10,5 +10,6 @@ assert "@AppStorage(DYStream.saverKey) private var dataSaver = true" in st, "蜂
 assert "@AppStorage(DYStream.wifiSaverKey) private var wifiSaver = false" in st, "Wi-Fi 省流量默认关"
 assert "static var wifiSaverOn: Bool { UserDefaults.standard.object(forKey: wifiSaverKey) as? Bool ?? false }" in s, "Wi-Fi 省流量默认关"
 u = (root / "UpdateChecker.swift").read_text()
-assert 'giteeRepo = "remon8/douduo"' in u and 'static let repo = "81199000/DouDuo"' in u, "更新检查源与开源仓库地址不对"
+assert 'static let repo = "JasonNF/DouDuo"' in u and 'api.github.com/repos/' in u
+assert "gitee.com" not in u and "oneduo.app" not in u
 print("ok saver default + update source")

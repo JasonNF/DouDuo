@@ -98,6 +98,15 @@ enum DYStreamPlan {
         return min(shape.total, max(byTime, shape.mediaStart + max(minimumHeadBytes, minimumMediaBytes)))
     }
 
+    /// 平均码率低估当前位置所需字节时，从已交给播放器的位置补足实际缺少的秒数。
+    static func topUp(base: Int64, fedEnd: Int64?, buffered: Double?, shape: Shape, cellular: Bool) -> Int64 {
+        guard let fedEnd, let buffered, buffered.isFinite else { return base }
+        let short = (cellular ? lookaheadCellular : lookaheadWiFi) - max(0, buffered)
+        guard short > 0 else { return base }
+        let extra = fedEnd + Int64(shape.bytesPerSecond * short * 1.5)
+        return min(shape.total, max(base, extra))
+    }
+
     /// 跳着读（拖进度 / 尾部 moov）给的临时窗口
     static func jumpWindow(from start: Int64, shape: Shape) -> Range<Int64> {
         let bytes = max(Int64(shape.bytesPerSecond * jumpWindowSeconds), 1024 * 1024)

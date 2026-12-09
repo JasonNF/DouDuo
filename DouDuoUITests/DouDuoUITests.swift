@@ -2,6 +2,33 @@ import XCTest
 
 /// DouDuo 核心流程：推荐流加载 → 视频在走 → 上滑切下一条 → 左滑作者/右滑关注 → 点作者进主页 → 能返回原生页
 final class DouDuoUITests: XCTestCase {
+    func testManualUpdateFromSettings() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment = ["DOUDUO_CHROME_MODE": "rail", "DOUDUO_HASHTAG_FIXTURE": "1", "DOUDUO_FAKEUPDATE": "1"]
+        app.launchArguments = ["-douyin_muted_v1", "YES", "-douyin_autoplay_v1", "NO", "-duoduomain_tab_v1", "首页"]
+        app.launch()
+        let more = app.buttons.matching(identifier: "douyin.more")
+        XCTAssertTrue(more.firstMatch.waitForExistence(timeout: 30))
+        let button = try XCTUnwrap(more.allElementsBoundByIndex.first { !$0.frame.isEmpty })
+        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        let settings = app.buttons["设置"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 10))
+        settings.tap()
+        XCTAssertTrue(app.buttons["settings.done"].waitForExistence(timeout: 10))
+        let check = app.buttons["douyin.about.check"]
+        for _ in 0..<8 where !check.isHittable { app.swipeUp() }
+        XCTAssertTrue(check.isHittable)
+        let open = app.buttons["whatsnew.update"]
+        XCTAssertFalse(open.exists)
+        attach(app, "manual-update-settings")
+        check.tap()
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        XCTAssertEqual(open.label, "查看发行版")
+        XCTAssertTrue(app.staticTexts["测试版更新说明"].waitForExistence(timeout: 5))
+        attach(app, "manual-update-sheet")
+    }
+
     func testShortVideoAutoPiPSettingPersists() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
